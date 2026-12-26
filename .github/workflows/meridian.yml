@@ -1,0 +1,44 @@
+name: Meridian watcher
+# Timed runs only start once this file is on the main branch.
+on:
+  schedule: [{cron: '7,17,27,37,47,57 * * * *'}]
+  workflow_dispatch:
+  push: {branches: [main], paths: ['hosted/data.mjs', 'cloud/**', 'meridian/**', '.github/workflows/meridian.yml']}
+permissions: {contents: write}
+concurrency: {group: meridian, cancel-in-progress: false}
+jobs:
+  watch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with: {node-version: 24}
+      - run: node --test meridian/test.mjs cloud/test.mjs
+      - name: Check the sources
+        run: |
+          mkdir -p "$RUNNER_TEMP/data"
+          if git fetch -q --depth 1 origin data; then git archive FETCH_HEAD | tar -x -C "$RUNNER_TEMP/data"; fi
+          node cloud/collect.mjs "$RUNNER_TEMP/data"
+      - name: Prepare free CPU ranking for important releases
+        timeout-minutes: 3
+        continue-on-error: true
+        run: |
+          node -e 'process.exit(require(process.argv[1]).some(q=>q.priority>=2)?0:1)' "$RUNNER_TEMP/data/queue.json" || exit 0
+          npm ci --prefix cloud/cpu --ignore-scripts --omit=optional --no-audit --no-fund
+          curl -fsSL --retry 1 --max-time 90 'https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF/resolve/9217f5db79a29953eb74d5343926648285ec7e67/qwen2.5-0.5b-instruct-q4_k_m.gguf' -o "$RUNNER_TEMP/model.gguf"
+          echo "74a4da8c9fdbcd15bd1f6d01d621410d31c6fc00986f5eb687824e7b93d7a9db  $RUNNER_TEMP/model.gguf" | sha256sum -c -
+          echo "MERIDIAN_GGUF=$RUNNER_TEMP/model.gguf" >> "$GITHUB_ENV"
+      - name: Review without paid providers
+        env:
+          MERIDIAN_MAX_CALLS: '500'
+        run: |
+          if ! timeout 260s node cloud/review.mjs "$RUNNER_TEMP/data"; then
+            MERIDIAN_GGUF='' node cloud/review.mjs "$RUNNER_TEMP/data"
+          fi
+      - name: Save to the data branch
+        env: {TOKEN: '${{ github.token }}'}
+        run: |
+          cd "$RUNNER_TEMP/data" && rm -rf .git && git init -q -b data && git add -A
+          git -c user.name=meridian-watcher -c user.email=actions@users.noreply.github.com commit -qm "Checked $(date -u +%FT%TZ)"
+          git push -q -f "https://x-access-token:$TOKEN@github.com/$GITHUB_REPOSITORY.git" data
